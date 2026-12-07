@@ -1,6 +1,3 @@
-"""projecter - 项目管理工具
+"""Project local Markdown notes to configured files."""
 
-简化版：管理项目 README 和笔记同步
-"""
-
-__version__ = "2.0.0"
+__version__ = "3.0.0"

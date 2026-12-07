@@ -1,424 +1,380 @@
-#!/usr/bin/env python3
-"""Projecter CLI - Manage projects and notes synchronization
+"""Command-line interface for projecter."""
 
-Commands:
-- create: Create a new project in workspace
-- delete: Delete a project from workspace
-- list: List all projects in workspace
-- tree: Display file tree of a project
-- distribute: Sync notes → workspace (one-way)
-- diff: Show diff between workspace and notes
-- link: Manually link project to note
-- view: View and display a note from notes directories
-- config: Manage configuration
+from __future__ import annotations
 
-The CLI is used to manage the workspace and fetch information from the notes side.
-"""
-
-import json
-import os
-import sys
-from pathlib import Path
+from typing import Any
 
 import click
 
-from .scanner import scan_projects, scan_notes, read_file_content
-from .matcher import match_project_to_notes
-from .collect import collect as collect_module
-from .distribute import distribute as distribute_module
-from .distribute import distribute
-from .diff import diff
-
-
-# Config file paths
-CONFIG_DIR = Path.home() / '.config' / 'projecter'
-CONFIG_FILE = CONFIG_DIR / 'config.json'
-
-
-def load_config():
-    """Load configuration from file"""
-    if CONFIG_FILE.exists():
-        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-            return json.load(f)
-    return None
-
-
-def save_config(config):
-    """Save configuration to file"""
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
-        json.dump(config, f, indent=2, ensure_ascii=False)
-
-
-def get_config():
-    """Get configuration, create interactively if not exists"""
-    config = load_config()
-    if config is None:
-        click.echo("First time setup, configuration required...")
-        config = create_config_interactive()
-    return config
-
-
-def create_config_interactive():
-    """Interactively create configuration"""
-    click.echo("\n=== Projecter Configuration ===")
-
-    workspace_dir = click.prompt("Workspace directory path", type=str)
-    while not os.path.isdir(workspace_dir):
-        click.echo(f"Directory does not exist: {workspace_dir}")
-        workspace_dir = click.prompt("Workspace directory path", type=str)
-
-    notes_dirs = []
-    click.echo("\nNotes directories (add multiple, empty line to finish)")
-    while True:
-        notes_dir = click.prompt("Notes directory path", type=str, default='')
-        if not notes_dir:
-            break
-        if os.path.isdir(notes_dir):
-            notes_dirs.append(notes_dir)
-            click.echo(f"Added: {notes_dir}")
-        else:
-            click.echo(f"Directory does not exist: {notes_dir}")
-
-    if not notes_dirs:
-        click.echo("Error: At least one notes directory is required")
-        sys.exit(1)
-
-    config = {
-        'workspace_dir': workspace_dir,
-        'notes_dirs': notes_dirs
-    }
-
-    save_config(config)
-    click.echo(f"\nConfiguration saved to: {CONFIG_FILE}")
-    return config
+from . import __version__
+from .cli_support import (
+    CLIContext,
+    ProjecterGroup,
+    as_jsonable,
+    guarded,
+    require_target,
+)
+from .config import config_get, config_set, config_show, load_config
+from .errors import NoteResolutionError
+from .models import NoteDocument
+from .notes import (
+    discover_notes,
+    resolve_discovered_note,
+    resolve_note,
+    select_scopes,
+)
+from .output import emit_json, json_text
+from .linking import register_note_links
+from .distribution import (
+    ExcludedNote,
+    BatchResult,
+    OperationResult,
+    operate_notes,
+    effective_registrations,
+    FAILURE_STATUSES,
+)
 
 
 @click.group(
-    help="""Projecter - Manage projects and notes synchronization
-
-Projecter manages the relationship between your workspace (project directories)
-and your notes. It provides commands to create projects, sync content between
-workspace and notes, and inspect differences.
-
-Configuration:
-  Config is stored in ~/.config/projecter/config.json
-  Run 'projecter config' to set up workspace and notes directories.
-"""
+    cls=ProjecterGroup,
+    context_settings={"help_option_names": ["-h", "--help"]},
+    help=(
+        "Distribute local Markdown notes to configured targets.\n\n"
+        "Select comma-separated SCOPE names before COMMAND, or use configured defaults."
+    ),
 )
-@click.version_option(version='2.0.0', prog_name='projecter')
-def cli():
-    """Projecter - Manage projects and notes synchronization"""
-    pass
+@click.option("--json", "json_output", is_flag=True, help="Emit stable JSON results.")
+@click.version_option(version=__version__, prog_name="projecter")
+@click.pass_context
+def cli(ctx: click.Context, json_output: bool) -> None:
+    """projecter [OPTIONS] [SCOPES] COMMAND ..."""
+    ctx.obj = CLIContext(scopes=ctx.meta.get("requested_scopes"), json_output=json_output)
 
 
-@cli.command(
-    short_help="Create a new project in workspace (NAME)",
-    help="""Create a new project in workspace
+@cli.command("read", short_help="[read] Display the current full Markdown note.")
+@click.argument("note")
+@click.pass_obj
+@guarded
+def read_command(context: CLIContext, note: str) -> None:
+    """Display NOTE from the live vault rather than the vector-index snapshot."""
 
-Arguments:
-  NAME    Name of the project to create
-
-Creates a new project directory in the configured workspace with a README.md
-containing YAML front-matter. The project field in YAML will be set to NAME.
-"""
-)
-@click.argument('name')
-def create(name):
-    """Create a new project in workspace"""
-    config = get_config()
-    workspace_dir = config.get('workspace_dir', config.get('project_dir'))
-    project_path = os.path.join(workspace_dir, name)
-
-    if os.path.exists(project_path):
-        click.echo(f"Error: Project '{name}' already exists")
-        sys.exit(1)
-
-    # Create project directory
-    os.makedirs(project_path)
-
-    # Create README.md
-    readme_path = os.path.join(project_path, 'README.md')
-    content = f"""---
-project: {name}
-tags:
----
-
-# {name}
-
-Project description...
-"""
-    with open(readme_path, 'w', encoding='utf-8') as f:
-        f.write(content)
-
-    click.echo(f"Created project: {name}")
-    click.echo(f"  Path: {project_path}")
-    click.echo(f"  README: {readme_path}")
+    config = load_config()
+    document = resolve_note(config, context.scopes, note)
+    if context.json_output:
+        emit_json({"note": _note_payload(document, include_content=True)})
+    else:
+        click.echo(document.content, nl=False)
 
 
-@cli.command(
-    short_help="Delete a project from workspace (NAME)",
-    help="""Delete a project from workspace
+@cli.command("list", short_help="[read] List visible notes and registrations.")
+@click.pass_obj
+@guarded
+def list_command(context: CLIContext) -> None:
+    """List every Markdown NOTE in the explicitly selected scopes."""
 
-Arguments:
-  NAME    Name of the project to delete
+    config = load_config()
+    selected_scope = select_scopes(config, context.scopes)
+    scope_order = {
+        physical_scope: position
+        for position, physical_scope in enumerate(selected_scope)
+    }
+    documents = sorted(
+        discover_notes(config, selected_scope),
+        key=lambda note: (
+            scope_order[note.scope],
+            note.note_id.casefold(),
+            note.note_id,
+        ),
+    )
+    notes = []
+    skipped = []
+    for document in documents:
+        try:
+            notes.append(_list_note_payload(document, config))
+        except ExcludedNote as exc:
+            skipped.append({"note_id": document.note_id, "reason": exc.message})
 
-Deletes the project directory and all its contents from the workspace.
-This operation cannot be undone. A confirmation prompt will be shown.
-"""
-)
-@click.argument('name')
-@click.confirmation_option(prompt='Are you sure you want to delete this project? This cannot be undone!')
-def delete(name):
-    """Delete a project from workspace"""
-    config = get_config()
-    workspace_dir = config.get('workspace_dir', config.get('project_dir'))
-    project_path = os.path.join(workspace_dir, name)
-
-    if not os.path.exists(project_path):
-        click.echo(f"Error: Project '{name}' does not exist")
-        sys.exit(1)
-
-    import shutil
-    shutil.rmtree(project_path)
-    click.echo(f"Deleted project: {name}")
-
-
-@cli.command(
-    short_help="List all projects in workspace",
-    help="""List all projects in workspace
-
-Displays all projects found in the workspace directory, along with their
-YAML 'project' field values if present.
-"""
-)
-def list():
-    """List all projects in workspace"""
-    config = get_config()
-    workspace_dir = config.get('workspace_dir', config.get('project_dir'))
-    projects = scan_projects(workspace_dir)
-
-    if not projects:
-        click.echo("No projects found")
+    if context.json_output:
+        emit_json({"scopes": list(selected_scope), "notes": notes, **({"skipped": skipped} if skipped else {})})
         return
 
-    click.echo(f"\nFound {len(projects)} projects:\n")
-    click.echo(f"{'Name':<20} {'Project Field'}")
-    click.echo("-" * 40)
-
-    for project in projects:
-        project_field = project.yaml_front.get('project', '-')
-        click.echo(f"{project.name:<20} {project_field}")
-
-
-@cli.command(
-    short_help="Display file tree of a project (NAME)",
-    help="""Display file tree of a project
-
-Arguments:
-  NAME    Name of the project
-
-Shows a simple file tree of the project directory, with README.md listed first.
-"""
-)
-@click.argument('name')
-def tree(name):
-    """Display file tree of a project"""
-    config = get_config()
-    workspace_dir = config.get('workspace_dir', config.get('project_dir'))
-    project_path = os.path.join(workspace_dir, name)
-
-    if not os.path.exists(project_path):
-        click.echo(f"Error: Project '{name}' does not exist")
-        sys.exit(1)
-
-    # Generate file tree
-    click.echo(f"\n{name}")
-    items = sorted(os.listdir(project_path))
-
-    # Ensure README.md is first
-    if 'README.md' in items:
-        items.remove('README.md')
-        items.insert(0, 'README.md')
-
-    for i, item in enumerate(items):
-        item_path = os.path.join(project_path, item)
-        is_dir = os.path.isdir(item_path)
-        suffix = "/" if is_dir else ""
-
-        prefix = "└── " if i == len(items) - 1 else "├── "
-        click.echo(f"{prefix}[{item}{suffix}]({item}{suffix})")
-
-    click.echo("\nFile tree generated")
+    for item in skipped:
+        click.echo(f"[skipped] {item['note_id']}: {item['reason']}", err=True)
+    for note in notes:
+        registrations = ",".join(note["project"]) or "-"
+        origins = ",".join(item["origin"] for item in note["registrations"]) or "-"
+        click.echo(f"{note['scope']}  {registrations}  {note['note_id']}  [{origins}]")
 
 
-# collect command is kept in Python but hidden from CLI
-# Users can still use: python -m projecter.collect
-def _collect(dry_run):
-    """Internal collect function (not exposed as CLI command)"""
-    config = get_config()
-    workspace_dir = config.get('workspace_dir', config.get('project_dir'))
-    projects = scan_projects(workspace_dir)
-    collect_module(projects, config.get('notes_dirs', config.get('note_dirs', [])), dry_run)
+def _note_selection_options(function: Any) -> Any:
+    function = click.option("--all", "all_notes", is_flag=True, help="Select all visible notes.")(
+        function
+    )
+    function = click.argument("note", required=False)(function)
+    return function
+
+
+def _run_content_operation(action: str, context: CLIContext, note: str | None, all_notes: bool, categories: tuple[str, ...]) -> None:
+    require_target(note, all_notes)
+    config = load_config()
+    scopes = select_scopes(config, context.scopes)
+    visible = discover_notes(config, scopes)
+    documents = visible if all_notes else [resolve_discovered_note(visible, scopes, note or "")]
+    result = operate_notes(action, documents, config, categories=categories, visible_notes=visible, selected_scopes=scopes)
+    _emit_batch(context, result)
+    exit_code = _batch_failure_exit_code(result)
+    if exit_code is not None:
+        raise click.exceptions.Exit(exit_code)
+
+
+@cli.command("diff", short_help="[read] Compare final outputs and publication policy.")
+@_note_selection_options
+@click.option("--category", "categories", multiple=True, help="Only inspect these categories.")
+@click.pass_obj
+@guarded
+def diff_command(context: CLIContext, note: str | None, all_notes: bool, categories: tuple[str, ...]) -> None:
+    _run_content_operation("diff", context, note, all_notes, categories)
+
+
+@cli.command("distribute", short_help="Publish projected content as ordinary files.")
+@_note_selection_options
+@click.option("--category", "categories", multiple=True, help="Only publish these categories.")
+@click.pass_obj
+@guarded
+def distribute_command(context: CLIContext, note: str | None, all_notes: bool, categories: tuple[str, ...]) -> None:
+    _run_content_operation("distribute", context, note, all_notes, categories)
 
 
 @cli.command(
-    short_help="Sync notes -> workspace (--dry-run)",
-    help="""Sync notes → workspace (one-way)
-
-Options:
-  --dry-run    Preview mode, do not actually execute
-
-Synchronizes content from notes directories to the workspace.
-Converts absolute paths to relative paths and removes log blocks.
-"""
+    "link",
+    short_help="Register targets in note YAML.",
 )
-@click.option('--dry-run', is_flag=True, help='Preview mode, do not actually execute')
-def distribute(dry_run):
-    """Sync notes → workspace (one-way)"""
-    config = get_config()
-    workspace_dir = config.get('workspace_dir', config.get('project_dir'))
-    projects = scan_projects(workspace_dir)
-    notes = scan_notes(config.get('notes_dirs', config.get('note_dirs', [])))
-    distribute_module(notes, projects, dry_run)
+@click.argument("note")
+@click.argument("targets", nargs=-1, required=True)
+@click.pass_obj
+@guarded
+def link_command(
+    context: CLIContext,
+    note: str,
+    targets: tuple[str, ...],
+) -> None:
+    """Add TARGET declarations without inspecting their destinations."""
+
+    config = load_config()
+    document = resolve_note(config, context.scopes, note)
+    result = register_note_links(document, targets)
+    if context.json_output:
+        emit_json({"action": "link", "result": result.to_dict()})
+        return
+    state = "changed" if result.changed else "unchanged"
+    click.echo(
+        f"link: {state}; added={len(result.added)}; targets={len(result.targets)}"
+    )
+    for declaration in result.added:
+        click.echo(f"[added] {declaration}")
 
 
-@cli.command(
-    name='diff',
-    short_help="Show diff between workspace and notes ([NAME] -v)",
-    help="""Show diff between workspace and notes
-
-Arguments:
-  [PROJECT_NAME]    Optional project name to check (default: check all)
-
-Options:
-  -v, --verbose    Show detailed differences
-
-Compares README files in workspace with corresponding notes and shows
-the differences. If no project name is specified, checks all projects.
-"""
+@cli.group(
+    "config",
+    short_help="Inspect or update projecter configuration.",
 )
-@click.argument('project_name', required=False)
-@click.option('-v', '--verbose', is_flag=True, help='Show detailed differences')
-def diff_cmd(project_name, verbose):
-    """Show diff between workspace and notes"""
-    config = get_config()
-    workspace_dir = config.get('workspace_dir', config.get('project_dir'))
-    projects = scan_projects(workspace_dir)
-    notes = scan_notes(config.get('notes_dirs', config.get('note_dirs', [])))
+def config_group() -> None:
+    """Inspect or atomically update the current user's projecter configuration."""
 
-    if project_name:
-        # Check specific project only
-        project = next((p for p in projects if p.name == project_name), None)
-        if not project:
-            click.echo(f"Error: Project '{project_name}' does not exist")
-            sys.exit(1)
 
-        note_map = {n.yaml_front.get('project') or n.name: n for n in notes}
-        note = note_map.get(project_name)
+@config_group.command("get")
+@click.argument("key")
+@click.pass_obj
+@guarded
+def config_get_command(context: CLIContext, key: str) -> None:
+    """Get one effective dotted configuration KEY."""
 
-        from .diff import diff_project_note, print_diff
-        result = diff_project_note(project, note)
-        print_diff(result, verbose)
+    value = config_get(key)
+    if context.json_output:
+        emit_json({"key": key, "value": as_jsonable(value)})
+    elif isinstance(value, (dict, list)):
+        click.echo(json_text(as_jsonable(value)))
     else:
-        # Check all projects
-        diff(projects, notes, verbose)
+        click.echo(str(value))
 
 
-@cli.command(
-    short_help="Manually link project to note (PROJECT NOTE)",
-    help="""Manually link project to note
+@config_group.command("set")
+@click.argument("key")
+@click.argument("value")
+@click.pass_obj
+@guarded
+def config_set_command(context: CLIContext, key: str, value: str) -> None:
+    """Validate, set and atomically save one dotted configuration KEY VALUE."""
 
-Arguments:
-  PROJECT    Project name in workspace
-  NOTE       Note name in notes directories
-
-Links a project to a note by modifying the YAML front-matter.
-Note: This feature is not yet fully implemented. You can manually
-edit the note's YAML front-matter to add the 'project' field.
-"""
-)
-@click.argument('project')
-@click.argument('note')
-def link(project, note):
-    """Manually link project to note"""
-    click.echo(f"Link feature not yet implemented: {project} <-> {note}")
-    click.echo("Tip: You can manually edit the note's YAML front-matter to add the 'project' field")
+    effective = config_set(key, value)
+    current = config_get(key)
+    if context.json_output:
+        emit_json(
+            {
+                "key": key,
+                "value": as_jsonable(current),
+                "config": as_jsonable(effective),
+            }
+        )
+    else:
+        click.echo(f"{key} = {current}")
 
 
-@cli.command(
-    name='view',
-    short_help="View and display a note from notes directories (NAME)",
-    help="""View and display a note from notes directories
+@config_group.command("show")
+@click.pass_obj
+@guarded
+def config_show_command(context: CLIContext) -> None:
+    """Show the effective configuration, including defaults."""
 
-Arguments:
-  NAME    Name of the note to view (without .md extension)
+    value = as_jsonable(config_show())
+    if context.json_output:
+        emit_json({"config": value})
+    else:
+        click.echo(json_text(value))
 
-Searches for NAME.md in all configured notes directories and displays
-its contents. If multiple notes with the same name exist, displays
-a warning and shows the first one found.
-"""
-)
-@click.argument('name')
-def view_note(name):
-    """Read and display a note from notes directories"""
-    config = get_config()
-    notes_dirs = config.get('notes_dirs', config.get('note_dirs', []))
 
-    # Search for {name}.md in all notes directories
-    found = []
-    for notes_dir in notes_dirs:
-        note_path = os.path.join(notes_dir, f"{name}.md")
-        if os.path.exists(note_path):
-            found.append(note_path)
+def _note_payload(document: NoteDocument, *, include_content: bool) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "note_id": document.note_id,
+        "scope": document.scope,
+        "path": str(document.path),
+        "metadata": as_jsonable(document.metadata),
+    }
+    if include_content:
+        payload["content"] = document.content
+    return payload
 
-    if not found:
-        click.echo(f"Error: Note '{name}' not found in any notes directory")
-        sys.exit(1)
 
-    if len(found) > 1:
-        click.echo(f"Warning: Multiple notes found, displaying first:")
-        for path in found:
-            click.echo(f"  - {path}")
+def _list_note_payload(document: NoteDocument, config: Any) -> dict[str, Any]:
+    """Return the canonical declarations without resolving target paths."""
 
-    # Read and display content
-    content = read_file_content(found[0])
-    # Handle encoding issues on Windows terminals (GBK codec)
     try:
-        click.echo(content)
-    except UnicodeEncodeError:
-        # Fallback: encode with errors='replace' for incompatible terminals
-        sys.stdout.write(content.encode(sys.stdout.encoding or 'utf-8', errors='replace').decode(sys.stdout.encoding or 'utf-8'))
-        sys.stdout.flush()
+        registrations = effective_registrations(document, config)
+        targets = tuple(item.declaration for item in registrations)
+    except ExcludedNote:
+        raise
+    except NoteResolutionError as exc:
+        details = {"note_id": document.note_id}
+        if isinstance(exc.details, dict):
+            details.update(exc.details)
+        raise NoteResolutionError(
+            f"invalid target metadata in {document.note_id}: {exc.message}",
+            details=details,
+        ) from exc
+
+    return {
+        "note_id": document.note_id,
+        "scope": document.scope,
+        "project": list(targets),
+        "registrations": [{"target": item.declaration, "origin": item.origin} for item in registrations],
+    }
 
 
-@cli.command(
-    short_help="Manage configuration",
-    help="""Manage configuration
+def _emit_batch(context: CLIContext, result: BatchResult) -> None:
+    if context.json_output:
+        emit_json(result.to_dict())
+        return
+    click.echo(
+        f"{result.action}: changed={result.changed_count}, failures={result.failure_count}"
+    )
+    for item in result.results:
+        warnings = tuple(
+            warning for warning in item.warnings
+            if result.action != "diff"
+            or not warning.startswith("no unique corresponding output for link:")
+        )
+        if result.action == "diff" and item.status == "identical":
+            for warning in warnings:
+                click.echo(f"warning: {item.note_id}: {warning}", err=True)
+            continue
+        is_failure = item.status in FAILURE_STATUSES
+        kind = f"/{item.kind}" if item.kind else ""
+        item_declaration = getattr(item, "declaration", None)
+        declaration = f" [{item_declaration}]" if item_declaration else ""
+        if item.target_path:
+            target = " -> " + item.target_path
+        else:
+            target = ""
+        click.echo(
+            f"[{item.status}] {item.note_id}{kind}{declaration}{target}",
+            err=is_failure,
+        )
+        if item.message:
+            click.echo(f"  {item.message}", err=is_failure)
+        for warning in warnings:
+            click.echo(f"  warning: {warning}", err=True)
+        if item.backup_path:
+            click.echo(f"  backup: {item.backup_path}")
+        item_diff = getattr(item, "diff", ())
+        if item_diff:
+            click.echo("  content diff:", err=is_failure)
+            for line in item_diff:
+                click.echo(
+                    f"    {line}",
+                    nl=not line.endswith("\n"),
+                    err=is_failure,
+                )
 
-Interactive command to view and modify the projecter configuration.
-Shows current workspace and notes directories, and allows reconfiguration.
-"""
-)
-def config():
-    """Manage configuration"""
-    current_config = load_config()
 
-    if current_config:
-        click.echo("\nCurrent configuration:")
-        workspace = current_config.get('workspace_dir', current_config.get('project_dir', 'Not set'))
-        notes = current_config.get('notes_dirs', current_config.get('note_dirs', []))
-        click.echo(f"  Workspace directory: {workspace}")
-        click.echo(f"  Notes directories: {', '.join(notes) if notes else 'Not set'}")
+def _batch_failure_exit_code(result: BatchResult) -> int | None:
+    """Choose exit status without flattening all failures into ``7``.
 
-    if click.confirm("\nReconfigure?"):
-        create_config_interactive()
+    Exit 7 means a genuinely partial or heterogeneous batch.  If every emitted
+    result failed for the same domain reason, preserve that underlying public
+    exit code so a harness can distinguish NOTE/target (4) from provider/I/O
+    (6).  Distribution result types may expose either ``exit_code``
+    or ``error_code``; the fallback remains compatible with the current v1
+    result dataclasses.
+    """
+
+    failures = [
+        item
+        for item in result.results
+        if item.status in FAILURE_STATUSES
+    ]
+    if not failures:
+        return None
+    successes = [
+        item
+        for item in result.results
+        if item.status not in FAILURE_STATUSES
+    ]
+    if successes:
+        return 7
+    codes = {_operation_failure_exit_code(item) for item in failures}
+    if len(codes) == 1:
+        return codes.pop()
+    return 7
 
 
-# Entry point
-def main():
-    cli()
+def _operation_failure_exit_code(item: OperationResult) -> int:
+    explicit = getattr(item, "exit_code", None)
+    if isinstance(explicit, int) and explicit in {4, 5, 6}:
+        return explicit
+
+    error_code = getattr(item, "error_code", None)
+    mapped = {
+        "note_error": 4,
+        "target_error": 4,
+        "index_error": 5,
+        "operation_error": 6,
+        "provider_error": 6,
+        "io_error": 6,
+    }.get(error_code)
+    if mapped is not None:
+        return mapped
+
+    # A multi-source conflict is a target-selection failure. Metadata, mapping,
+    # and collision failures share NOTE/target exit code 4; runtime I/O is 6.
+    if item.status in {"blocked", "collision", "invalid"}:
+        return 4
+    return 6
 
 
-if __name__ == '__main__':
-    main()
+def main() -> None:
+    """Console-script entry point."""
+
+    cli(prog_name="projecter")
+
+
+__all__ = ["cli", "main"]

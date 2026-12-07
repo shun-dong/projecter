@@ -1,0 +1,116 @@
+{
+  "scopes": {
+    "public": "/home/example/Notes/Public",
+    "private": "/home/example/Notes/Private",
+    "flow": "/home/example/Notes/Flow"
+  },
+  "default_scopes": [
+    "public"
+  ],
+  "link_maps": {
+    "blog": {
+      "addresses": [
+        "/home/example/blog/source/_posts/{value}.md"
+      ],
+      "scopes": [
+        "public"
+      ],
+      "write": {
+        "overwrite": true
+      },
+      "filename": {
+        "replacements": [
+          {
+            "from": " ",
+            "to": "_"
+          },
+          {
+            "from": "!",
+            "to": ""
+          }
+        ],
+        "exclude": [
+          "*+*"
+        ]
+      },
+      "frontmatter": {
+        "set": {
+          "title": "{output_stem}"
+        }
+      },
+      "content": {
+        "remove_sections": [
+          "(?i)^log\\b"
+        ],
+        "remove_lines": [
+          "%% private %%"
+        ]
+      },
+      "links": {
+        "attachments": "markdown"
+      },
+      "attachments": {
+        "enabled": true,
+        "target_dir": "/home/example/blog/source/images",
+        "url_prefix": "images",
+        "replacements": [
+          {
+            "from": " ",
+            "to": "_"
+          }
+        ]
+      },
+      "math": {
+        "escape_markdown": true,
+        "escape_template_symbols": true
+      }
+    },
+    "skill": {
+      "addresses": [
+        "/home/example/.agents/skills/{value}/SKILL.md",
+        "/home/example/second-client/skills/{value}/SKILL.md"
+      ],
+      "scopes": [],
+      "write": {
+        "overwrite": true
+      },
+      "frontmatter": {
+        "keep": [
+          "name",
+          "description"
+        ]
+      },
+      "content": {
+        "remove_sections": [
+          "(?i)^log\\b"
+        ],
+        "remove_lines": [
+          "%% private %%"
+        ]
+      },
+      "links": {
+        "rewrite_local": true
+      }
+    },
+    "readme": {
+      "addresses": [
+        "/home/example/Projects/{value}/README.md"
+      ],
+      "scopes": [],
+      "write": {
+        "overwrite": true
+      },
+      "frontmatter": {
+        "keep": []
+      },
+      "content": {
+        "remove_sections": [
+          "(?i)^log\\b"
+        ],
+        "remove_lines": [
+          "%% private %%"
+        ]
+      }
+    }
+  }
+}

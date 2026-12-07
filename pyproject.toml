@@ -4,19 +4,27 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "projecter"
-version = "2.0.0"
+version = "3.0.0"
 authors = [
     { name="Kaelvio", email="sun_don@foxmail.com" }
 ]
-description = "Manage project README and notes synchronization"
+description = "Project local Markdown notes and attachments into configured targets"
 readme = "README.md"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 dependencies = [
-    "click>=8.0.0"
+    "click>=8.1,<9",
+    "PyYAML>=6,<7",
 ]
 
 [project.scripts]
-projecter = "projecter.cli:cli"
+projecter = "projecter.cli:main"
+
+[project.optional-dependencies]
+dev = ["pytest>=8,<9"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
